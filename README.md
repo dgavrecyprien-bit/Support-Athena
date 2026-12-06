@@ -1,2 +1,31 @@
-# Support-Athena
-Support-Bot | Discord Support System  Bot Discord multifonction. Gestion avancée des tickets. Modération et administration. Logs et automatisation. Gestion de communauté. Plus de 100 commandes prévues.  Développé en JavaScript avec Discord.js.  © 2026 - Support-Bot
+# Support Athena
+
+Bot Discord multifonction.
+
+## Installation
+
+1. Installer Node.js 20+
+2. Exécuter npm install
+3. Configurer le fichier .env
+4. Exécuter npm start
+
+## Technologies
+
+- JavaScript
+- Discord.js v14
+- Node.js
+- dotenv
+
+## Fonctionnalités
+
+- Modération
+- Sécurité
+- Tickets
+- Gestion du staff
+- Sauvegardes
+- Sondages
+- Giveaways
+- Gestion vocale
+- Niveaux et XP
+- Informations serveur
+- 
