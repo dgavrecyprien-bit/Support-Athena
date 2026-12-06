@@ -1,497 +1,361 @@
-require("dotenv").config();
 
-const fs = require("node:fs");
-const path = require("node:path");
+require("dotenv").config();
 
 const {
   Client,
   GatewayIntentBits,
   Partials,
+  EmbedBuilder,
+  PermissionsBitField,
+  ChannelType,
   REST,
   Routes,
-  SlashCommandBuilder,
-  PermissionFlagsBits,
-  EmbedBuilder,
-  ChannelType,
-  PermissionsBitField
+  SlashCommandBuilder
 } = require("discord.js");
 
-// CONFIGURATION
-const TOKEN = process.env.DISCORD_TOKEN;
-const CLIENT_ID = process.env.CLIENT_ID;
+const fs = require("fs");
 
-if (!TOKEN || !CLIENT_ID) {
-  console.error("Configuration manquante dans .env");
+// ================== CONFIGURATION ==================
+
+const { DISCORD_TOKEN, CLIENT_ID, GUILD_ID } = process.env;
+const PREFIX = "!";
+
+if (!DISCORD_TOKEN || !CLIENT_ID || !GUILD_ID) {
+  console.error("Configure DISCORD_TOKEN, CLIENT_ID et GUILD_ID dans .env");
   process.exit(1);
 }
 
-// BASE DE DONNÉES
-const DATA_DIR = path.join(__dirname, "data");
-
-fs.mkdirSync(DATA_DIR, { recursive: true });
-
-const DB_FILE = path.join(DATA_DIR, "database.json");
-
-function readDB() {
-  try {
-    return JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
-  } catch {
-    return {};
-  }
-}
-
-const db = readDB();
-
-function saveDB() {
-  fs.writeFileSync(
-    DB_FILE,
-    JSON.stringify(db, null, 2)
-  );
-}
-
-function guildData(guildId) {
-  db[guildId] ??= {
-    warnings: {},
-    blacklist: [],
-    whitelist: [],
-    config: {},
-    service: {},
-    absences: {},
-    tickets: {}
-  };
-
-  return db[guildId];
-}
-
-// CLIENT DISCORD
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
-    GatewayIntentBits.GuildModeration,
-    GatewayIntentBits.GuildVoiceStates
+    GatewayIntentBits.GuildModeration
   ],
-  partials: [
-    Partials.Message,
-    Partials.Channel,
-    Partials.GuildMember
-  ]
+  partials: [Partials.Message, Partials.Channel]
 });
 
-// PERMISSIONS
-function isMod(interaction) {
-  return (
-    interaction.memberPermissions?.has(
-      PermissionFlagsBits.ModerateMembers
-    ) ||
-    interaction.memberPermissions?.has(
-      PermissionFlagsBits.ManageMessages
-    ) ||
-    interaction.memberPermissions?.has(
-      PermissionFlagsBits.Administrator
-    )
+// ================== BASE DE DONNÉES ==================
+
+const DB_FILE = "./database.json";
+
+let db = {
+  guilds: {},
+  warnings: {},
+  afk: {}
+};
+
+if (fs.existsSync(DB_FILE)) {
+  try {
+    db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, "utf8")) };
+  } catch (error) {
+    console.error("Erreur de lecture de database.json :", error);
+  }
+}
+
+function saveDB() {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
+
+function getConfig(guildId) {
+  if (!db.guilds[guildId]) {
+    db.guilds[guildId] = {
+      prefix: PREFIX,
+      logs: null,
+      welcome: null,
+      staff: null
+    };
+  }
+  return db.guilds[guildId];
+}
+
+function afkKey(guildId, userId) {
+  return `${guildId}:${userId}`;
+}
+
+// ================== OUTILS ==================
+
+function isSlash(ctx) {
+  return typeof ctx.isChatInputCommand === "function" &&
+    ctx.isChatInputCommand();
+}
+
+function getText(ctx) {
+  return isSlash(ctx)
+    ? (ctx.options.getString("texte") || "")
+    : (ctx.args || []).join(" ");
+}
+
+function getMember(ctx) {
+  if (isSlash(ctx)) return ctx.options.getMember("membre");
+
+  const mentioned = ctx.message.mentions.members.first();
+  if (mentioned) return mentioned;
+
+  const id = ctx.args?.[0]?.replace(/[<@!>]/g, "");
+  return id ? ctx.guild.members.cache.get(id) : null;
+}
+
+function getRole(ctx) {
+  if (isSlash(ctx)) return ctx.options.getRole("role");
+
+  const mentioned = ctx.message.mentions.roles.first();
+  if (mentioned) return mentioned;
+
+  const id = ctx.args?.[0]?.replace(/[<@&>]/g, "");
+  return id ? ctx.guild.roles.cache.get(id) : null;
+}
+
+function getChannel(ctx) {
+  if (isSlash(ctx)) return ctx.options.getChannel("salon");
+
+  const mentioned = ctx.message.mentions.channels.first();
+  if (mentioned) return mentioned;
+
+  const id = ctx.args?.[0]?.replace(/[<#>]/g, "");
+  return id ? ctx.guild.channels.cache.get(id) : null;
+}
+
+function getNumber(ctx, fallback = 1) {
+  const value = isSlash(ctx)
+    ? ctx.options.getInteger("nombre")
+    : Number(ctx.args?.[0]);
+
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function isAdmin(ctx) {
+  return ctx.memberPermissions?.has(
+    PermissionsBitField.Flags.Administrator
+  ) || ctx.member?.permissions?.has(
+    PermissionsBitField.Flags.Administrator
   );
 }
 
-function isAdmin(interaction) {
-  return interaction.memberPermissions?.has(
-    PermissionFlagsBits.Administrator
-  );
+function hasPermission(ctx, permission) {
+  return ctx.memberPermissions?.has(permission) ||
+    ctx.member?.permissions?.has(permission);
 }
 
-// RÉPONSES
-function fail(interaction, message) {
-  return interaction.reply({
-    content: "⛔ " + message,
-    ephemeral: true
-  });
-}
-
-function createEmbed(title, description) {
-  return new EmbedBuilder()
-    .setColor(0x5865F2)
-    .setTitle(title)
-    .setDescription(description)
-    .setTimestamp();
-}
-
-async function reply(interaction, title, description) {
-  return interaction.reply({
-    embeds: [createEmbed(title, description)],
-    ephemeral: true
-  });
-}
-
-function memberOption(interaction) {
-  return interaction.options.getMember("membre");
-}
-
-function textOption(interaction) {
-  return interaction.options.getString("texte");
-}
-
-function requireMod(interaction) {
-  if (!isMod(interaction)) {
-    fail(interaction, "Permission de modération nécessaire.");
-    return false;
+async function reply(ctx, content, ephemeral = true) {
+  if (isSlash(ctx)) {
+    if (ctx.replied || ctx.deferred) {
+      return ctx.followUp({ content, ephemeral });
+    }
+    return ctx.reply({ content, ephemeral });
   }
-
-  return true;
+  return ctx.reply(content);
 }
 
-function requireAdmin(interaction) {
-  if (!isAdmin(interaction)) {
-    fail(interaction, "Permission administrateur nécessaire.");
-    return false;
-  }
-
-  return true;
+async function requireAdmin(ctx) {
+  if (isAdmin(ctx)) return true;
+  await reply(ctx, "Permission administrateur nécessaire.");
+  return false;
 }
-// ==========================================
-// PARTIE 2/4 — COMMANDES DU BOT
-// ==========================================
 
-const commands = [
-  {
-    name: "help",
-    description: "Affiche les commandes du bot"
-  },
-  {
-    name: "serverinfo",
-    description: "Affiche les informations du serveur"
-  },
-  {
-    name: "userinfo",
-    description: "Affiche les informations d'un membre",
-    options: [
-      {
-        name: "membre",
-        description: "Le membre à consulter",
-        type: 6,
-        required: false
-      }
+async function requireMod(ctx) {
+  if (
+    isAdmin(ctx) ||
+    hasPermission(ctx, PermissionsBitField.Flags.ModerateMembers)
+  ) return true;
+
+  await reply(ctx, "Permission de modération nécessaire.");
+  return false;
+}
+
+async function sendLog(guild, content) {
+  const id = getConfig(guild.id).logs;
+  if (!id) return;
+
+  const channel = guild.channels.cache.get(id);
+  if (!channel) return;
+
+  await channel.send({
+    embeds: [
+      new EmbedBuilder()
+        .setColor("#5865F2")
+        .setDescription(content)
+        .setTimestamp()
     ]
-  },
-  {
-    name: "avatar",
-    description: "Affiche l'avatar d'un membre",
-    options: [
-      {
-        name: "membre",
-        description: "Le membre à consulter",
-        type: 6,
-        required: false
-      }
-    ]
-  },
-  {
-    name: "clear",
-    description: "Supprime plusieurs messages",
-    options: [
-      {
-        name: "nombre",
-        description: "Nombre de messages à supprimer",
-        type: 4,
-        required: true,
-        min_value: 1,
-        max_value: 100
-      }
-    ]
-  },
-  {
-    name: "kick",
-    description: "Expulse un membre",
-    options: [
-      {
-        name: "membre",
-        description: "Le membre à expulser",
-        type: 6,
-        required: true
-      },
-      {
-        name: "raison",
-        description: "Raison de l'expulsion",
-        type: 3,
-        required: false
-      }
-    ]
-  },
-  {
-    name: "ban",
-    description: "Bannit un membre",
-    options: [
-      {
-        name: "membre",
-        description: "Le membre à bannir",
-        type: 6,
-        required: true
-      },
-      {
-        name: "raison",
-        description: "Raison du bannissement",
-        type: 3,
-        required: false
-      }
-    ]
-  },
-  {
-    name: "unban",
-    description: "Débannit un utilisateur",
-    options: [
-      {
-        name: "identifiant",
-        description: "Identifiant Discord",
-        type: 3,
-        required: true
-      }
-    ]
-  },
-  {
-    name: "lock",
-    description: "Verrouille le salon actuel"
-  },
-  {
-    name: "unlock",
-    description: "Déverrouille le salon actuel"
-  }
+  }).catch(() => {});
+}
+
+// ================== 65 COMMANDES ==================
+
+const commandNames = [
+  "help", "ping", "serverinfo", "userinfo", "avatar",
+  "servericon", "membercount", "rolelist", "channellist",
+  "botinfo", "uptime", "say", "embed", "poll",
+  "suggest", "report", "ticket", "ticketclose", "ticketadd",
+  "ticketremove", "setlogs", "setwelcome", "setstaff",
+  "setprefix", "prefix", "announce", "clear", "slowmode",
+  "lock", "unlock", "hide", "show", "nick", "kick",
+  "ban", "unban", "timeout", "untimeout", "warn",
+  "warnings", "clearwarn", "purge", "purgebots",
+  "purgeuser", "roleadd", "roleremove", "roleinfo",
+  "channelinfo", "createchannel", "createrole", "afk",
+  "back", "eightball", "choose", "roll", "coinflip",
+  "random", "math", "reverse", "uppercase", "lowercase",
+  "invite", "serverstats", "usercount", "ia"
 ];
 
-// ==========================================
-// FIN DE LA PARTIE 2/4
-// ==========================================
-// ==========================================
-// PARTIE 3/4 — EXÉCUTION DES COMMANDES
-// ==========================================
+const descriptions = {
+  help: "Afficher les commandes",
+  ping: "Voir la latence",
+  serverinfo: "Informations du serveur",
+  userinfo: "Informations d'un membre",
+  avatar: "Afficher un avatar",
+  servericon: "Afficher l'icône du serveur",
+  membercount: "Nombre de membres",
+  rolelist: "Liste des rôles",
+  channellist: "Liste des salons",
+  botinfo: "Informations du bot",
+  uptime: "Temps de fonctionnement",
+  say: "Faire parler le bot",
+  embed: "Envoyer un embed",
+  poll: "Créer un sondage",
+  suggest: "Envoyer une suggestion",
+  report: "Signaler un problème",
+  ticket: "Créer un ticket",
+  ticketclose: "Fermer un ticket",
+  ticketadd: "Ajouter un membre au ticket",
+  ticketremove: "Retirer un membre du ticket",
+  setlogs: "Configurer les logs",
+  setwelcome: "Configurer les bienvenues",
+  setstaff: "Configurer le rôle du staff",
+  setprefix: "Modifier le préfixe",
+  prefix: "Voir le préfixe",
+  announce: "Faire une annonce",
+  clear: "Supprimer des messages",
+  slowmode: "Configurer le mode lent",
+  lock: "Verrouiller un salon",
+  unlock: "Déverrouiller un salon",
+  hide: "Cacher un salon",
+  show: "Afficher un salon",
+  nick: "Modifier un pseudo",
+  kick: "Expulser un membre",
+  ban: "Bannir un membre",
+  unban: "Débannir un membre",
+  timeout: "Mettre en timeout",
+  untimeout: "Retirer un timeout",
+  warn: "Avertir un membre",
+  warnings: "Voir les avertissements",
+  clearwarn: "Effacer les avertissements",
+  purge: "Nettoyer les messages",
+  purgebots: "Supprimer les messages des bots",
+  purgeuser: "Supprimer les messages d'un membre",
+  roleadd: "Ajouter un rôle",
+  roleremove: "Retirer un rôle",
+  roleinfo: "Informations sur un rôle",
+  channelinfo: "Informations sur un salon",
+  createchannel: "Créer un salon",
+  createrole: "Créer un rôle",
+  afk: "Activer le statut AFK",
+  back: "Retirer le statut AFK",
+  eightball: "Réponse aléatoire",
+  choose: "Choisir entre plusieurs propositions",
+  roll: "Lancer un dé",
+  coinflip: "Pile ou face",
+  random: "Nombre aléatoire",
+  math: "Calculatrice simple",
+  reverse: "Inverser un texte",
+  uppercase: "Mettre en majuscules",
+  lowercase: "Mettre en minuscules",
+  invite: "Lien d'invitation",
+  serverstats: "Statistiques du serveur",
+  usercount: "Nombre de membres",
+  ia: "Assistant à réponses prédéfinies"
+};
 
-client.on("interactionCreate", async (interaction) => {
-  if (!interaction.isChatInputCommand()) return;
+const slashCommands = commandNames.map(name => {
+  const command = new SlashCommandBuilder()
+    .setName(name)
+    .setDescription(descriptions[name]);
 
-  const { commandName } = interaction;
+  command.addStringOption(option =>
+    option.setName("texte")
+      .setDescription("Texte ou raison")
+      .setRequired(false)
+  );
 
-  try {
-    // HELP
-    if (commandName === "help") {
-      return interaction.reply({
-        content: "**Support Athena — Commandes disponibles**\n\n/help\n/serverinfo\n/userinfo\n/avatar\n/clear\n/kick\n/ban\n/unban\n/lock\n/unlock",
-        ephemeral: true
-      });
-    }
+  command.addUserOption(option =>
+    option.setName("membre")
+      .setDescription("Membre concerné")
+      .setRequired(false)
+  );
 
-    // SERVERINFO
-    if (commandName === "serverinfo") {
-      const guild = interaction.guild;
+  command.addIntegerOption(option =>
+    option.setName("nombre")
+      .setDescription("Nombre")
+      .setRequired(false)
+  );
 
-      return interaction.reply({
-        embeds: [{
-          title: `Informations de ${guild.name}`,
-          fields: [
-            { name: "Membres", value: `${guild.memberCount}`, inline: true },
-            { name: "Salons", value: `${guild.channels.cache.size}`, inline: true },
-            { name: "Créé le", value: `<t:${Math.floor(guild.createdTimestamp / 1000)}:D>` }
-          ],
-          color: 5793266
-        }]
-      });
-    }
+  command.addRoleOption(option =>
+    option.setName("role")
+      .setDescription("Rôle concerné")
+      .setRequired(false)
+  );
 
-    // USERINFO
-    if (commandName === "userinfo") {
-      const member = interaction.options.getMember("membre") || interaction.member;
+  command.addChannelOption(option =>
+    option.setName("salon")
+      .setDescription("Salon concerné")
+      .addChannelTypes(ChannelType.GuildText)
+      .setRequired(false)
+  );
 
-      return interaction.reply({
-        embeds: [{
-          title: `Informations de ${member.user.tag}`,
-          thumbnail: { url: member.user.displayAvatarURL() },
-          fields: [
-            { name: "ID", value: member.id },
-            { name: "Compte créé", value: `<t:${Math.floor(member.user.createdTimestamp / 1000)}:D>` },
-            { name: "A rejoint", value: `<t:${Math.floor(member.joinedTimestamp / 1000)}:D>` }
-          ],
-          color: 5793266
-        }]
-      });
-    }
-
-    // AVATAR
-    if (commandName === "avatar") {
-      const user = interaction.options.getUser("membre") || interaction.user;
-
-      return interaction.reply({
-        embeds: [{
-          title: `Avatar de ${user.tag}`,
-          image: { url: user.displayAvatarURL({ size: 1024 }) },
-          color: 5793266
-        }]
-      });
-    }
-
-    // CLEAR
-    if (commandName === "clear") {
-      if (!interaction.memberPermissions.has("ManageMessages")) {
-        return interaction.reply({ content: "Tu n'as pas la permission.", ephemeral: true });
-      }
-
-      const nombre = interaction.options.getInteger("nombre");
-
-      await interaction.channel.bulkDelete(nombre, true);
-
-      return interaction.reply({
-        content: `${nombre} messages supprimés.`,
-        ephemeral: true
-      });
-    }
-
-    // KICK
-    if (commandName === "kick") {
-      if (!interaction.memberPermissions.has("KickMembers")) {
-        return interaction.reply({ content: "Tu n'as pas la permission.", ephemeral: true });
-      }
-
-      const member = interaction.options.getMember("membre");
-      const raison = interaction.options.getString("raison") || "Aucune raison";
-
-      if (!member) {
-        return interaction.reply({ content: "Membre introuvable.", ephemeral: true });
-      }
-
-      await member.kick(raison);
-
-      return interaction.reply({
-        content: `${member.user.tag} a été expulsé. Raison : ${raison}`
-      });
-    }
-
-    // BAN
-    if (commandName === "ban") {
-      if (!interaction.memberPermissions.has("BanMembers")) {
-        return interaction.reply({ content: "Tu n'as pas la permission.", ephemeral: true });
-      }
-
-      const member = interaction.options.getMember("membre");
-      const raison = interaction.options.getString("raison") || "Aucune raison";
-
-      if (!member) {
-        return interaction.reply({ content: "Membre introuvable.", ephemeral: true });
-      }
-
-      await member.ban({ reason: raison });
-
-      return interaction.reply({
-        content: `${member.user.tag} a été banni. Raison : ${raison}`
-      });
-    }
-
-    // UNBAN
-    if (commandName === "unban") {
-      if (!interaction.memberPermissions.has("BanMembers")) {
-        return interaction.reply({ content: "Tu n'as pas la permission.", ephemeral: true });
-      }
-
-      const identifiant = interaction.options.getString("identifiant");
-
-      await interaction.guild.members.unban(identifiant);
-
-      return interaction.reply({
-        content: `L'utilisateur ${identifiant} a été débanni.`
-      });
-    }
-
-    // LOCK
-    if (commandName === "lock") {
-      if (!interaction.memberPermissions.has("ManageChannels")) {
-        return interaction.reply({ content: "Tu n'as pas la permission.", ephemeral: true });
-      }
-
-      await interaction.channel.permissionOverwrites.edit(
-        interaction.guild.roles.everyone,
-        { SendMessages: false }
-      );
-
-      return interaction.reply({ content: "Salon verrouillé." });
-    }
-
-    // UNLOCK
-    if (commandName === "unlock") {
-      if (!interaction.memberPermissions.has("ManageChannels")) {
-        return interaction.reply({ content: "Tu n'as pas la permission.", ephemeral: true });
-      }
-
-      await interaction.channel.permissionOverwrites.edit(
-        interaction.guild.roles.everyone,
-        { SendMessages: null }
-      );
-
-      return interaction.reply({ content: "Salon déverrouillé." });
-    }
-
-  } catch (error) {
-    console.error("Erreur commande :", error);
-
-    const message = {
-      content: "Une erreur est survenue pendant l'exécution de la commande.",
-      ephemeral: true
-    };
-
-    if (interaction.replied || interaction.deferred) {
-      await interaction.followUp(message).catch(() => {});
-    } else {
-      await interaction.reply(message).catch(() => {});
-    }
-  }
+  return command.toJSON();
 });
 
-// ==========================================
-// FIN DE LA PARTIE 3/4
-// ==========================================
-// ==========================================
-// PARTIE 4/4 — ENREGISTREMENT ET DÉMARRAGE
-// ==========================================
+// ================== EXÉCUTION DES COMMANDES ==================
 
-// Enregistrement des commandes slash
-const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);
+async function execute(name, ctx) {
+  const guild = ctx.guild;
+  const text = getText(ctx);
+  const target = getMember(ctx);
+  const role = getRole(ctx);
+  const channel = getChannel(ctx);
+  const number = getNumber(ctx);
+  const cfg = guild ? getConfig(guild.id) : null;
+  const author = ctx.user || ctx.author;
 
-async function registerCommands() {
-  try {
-    console.log("Enregistrement des commandes...");
+  switch (name) {
+    case "help": {
+      const embed = new EmbedBuilder()
+        .setColor("#5865F2")
+        .setTitle("Support Athena — Commandes")
+        .setDescription(
+          commandNames.map(c => `\`/${c}\`  •  \`!${c}\``).join("\n")
+        )
+        .setFooter({ text: "65 commandes • Support Athena" });
 
-    await rest.put(
-      Routes.applicationGuildCommands(
-        process.env.CLIENT_ID,
-        process.env.GUILD_ID
-      ),
-      { body: commands }
-    );
+      return isSlash(ctx)
+        ? ctx.reply({ embeds: [embed], ephemeral: true })
+        : ctx.reply({ embeds: [embed] });
+    }
 
-    console.log("Commandes enregistrées avec succès !");
-  } catch (error) {
-    console.error("Erreur d'enregistrement :", error);
-  }
-}
+    case "ping":
+      return reply(ctx, `Pong ! ${client.ws.ping} ms`);
 
-// Connexion du bot
-client.once("ready", () => {
-  console.log(`Support Athena est connecté en tant que ${client.user.tag}`);
-});
+    case "serverinfo": {
+      const embed = new EmbedBuilder()
+        .setColor("#5865F2")
+        .setTitle(guild.name)
+        .addFields(
+          { name: "ID", value: guild.id, inline: true },
+          { name: "Membres", value: `${guild.memberCount}`, inline: true },
+          { name: "Salons", value: `${guild.channels.cache.size}`, inline: true },
+          { name: "Rôles", value: `${guild.roles.cache.size}`, inline: true },
+          { name: "Création", value: `<t:${Math.floor(guild.createdTimestamp / 1000)}:D>` }
+        );
 
-// Vérification des identifiants
-if (!process.env.DISCORD_TOKEN) {
-  console.error("Erreur : DISCORD_TOKEN manquant dans le fichier .env");
-  process.exit(1);
-}
+      if (guild.iconURL()) embed.setThumbnail(guild.iconURL({ size: 512 }));
+      return ctx.reply({ embeds: [embed] });
+    }
 
-if (!process.env.CLIENT_ID || !process.env.GUILD_ID) {
-  console.error("Erreur : CLIENT_ID ou GUILD_ID manquant dans le fichier .env");
-  process.exit(1);
-}
-
-// Démarrage
-(async () => {
-  await registerCommands();
-  await client.login(process.env.DISCORD_TOKEN);
-})();
-
-// ==========================================
-// FIN DU BOT SUPPORT ATHENA
-// =========================================
+    case "userinfo": {
+      const user = target?.user || author;
+      const embed = new EmbedBuilder()
+        .setColor("#5865F2")
+        .setTitle(`Profil de ${user.tag}`)
+        .setThumbnail(user.displayAvatarUR
